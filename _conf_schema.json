@@ -58,7 +58,16 @@
               "type": "string"
             },
             "default": [],
-            "hint": "留空时跟随插件整体范围（all/groups/private）；填写群号、私聊 QQ 号或完整会话 UMO 后，本方案只对这些会话生效。多个会话请逐项添加。"
+            "hint": "仅当会话过滤模式=whitelist 时生效。留空时跟随插件整体范围（all/groups/private）；填写群号、私聊 QQ 号或完整会话 UMO 后，本方案只对这些会话生效。多个会话请逐项添加。与豁免名单互斥。"
+          },
+          "exempt_sessions": {
+            "description": "会话豁免名单",
+            "type": "list",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "hint": "仅当会话过滤模式=exempt 时生效。留空时跟随插件整体范围（all/groups/private）；填写群号、私聊 QQ 号或完整会话 UMO 后，这些会话不受本方案控制，其余范围内会话正常静默。与白名单互斥。"
           }
         }
       }
@@ -98,6 +107,16 @@
       "private"
     ],
     "default": "all"
+  },
+  "session_filter_mode": {
+    "description": "会话过滤模式",
+    "type": "string",
+    "hint": "whitelist=使用方案里的会话白名单（只对名单内生效）；exempt=使用会话豁免名单（名单内不静默，其余正常静默）。两者互斥，只读取当前模式对应的名单。",
+    "options": [
+      "whitelist",
+      "exempt"
+    ],
+    "default": "whitelist"
   },
   "block_mode": {
     "description": "静默强度",

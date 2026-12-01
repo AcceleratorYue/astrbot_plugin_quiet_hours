@@ -454,6 +454,92 @@ def test_scheme_whitelist_overlay() -> None:
     print("✅ 方案白名单：空跟随全局 / 群号 / 私聊 QQ / 完整 UMO / 会话叠加")
 
 
+def test_scheme_exempt_overlay() -> None:
+    # 豁免名单解析：列表与完整 UMO 都保留。
+    parsed = qh.parse_schemes(
+        [
+            {
+                "name": "豁免",
+                "windows": ["00:00-06:00"],
+                "exempt_sessions": ["123456", "aiocqhttp:FriendMessage:10001"],
+            }
+        ]
+    )
+    assert parsed[0].exempt_sessions == frozenset(
+        ["123456", "aiocqhttp:FriendMessage:10001"]
+    )
+
+    night = datetime(2026, 10, 21, 3, 0, tzinfo=TZ)
+    target_event = FakeEvent(group="123456", umo="aiocqhttp:GroupMessage:123456")
+    other_group = FakeEvent(group="999999", umo="aiocqhttp:GroupMessage:999999")
+    private_event = FakeEvent(
+        group=None,
+        private=True,
+        sender="10001",
+        umo="aiocqhttp:FriendMessage:10001",
+    )
+
+    scheme = {
+        "name": "夜间豁免",
+        "windows": ["00:00-06:00"],
+        "exempt_sessions": ["123456"],
+    }
+    plugin = make_plugin(
+        {"schemes": [scheme], "scope": "all", "session_filter_mode": "exempt"}
+    )
+    plugin._now = lambda: night
+
+    assert not plugin._quiet_now(target_event).active
+    assert plugin._quiet_now(other_group).active
+    assert plugin._quiet_now(private_event).active
+
+    # 空豁免名单跟随全局范围：scope=groups 时私聊不进入静默。
+    empty_exempt = make_plugin(
+        {
+            "schemes": [{"name": "全局", "windows": ["00:00-06:00"]}],
+            "scope": "groups",
+            "session_filter_mode": "exempt",
+        }
+    )
+    empty_exempt._now = lambda: night
+    assert not empty_exempt._quiet_now(private_event).active
+    assert empty_exempt._quiet_now(other_group).active
+
+    # 两种模式互斥：只读取当前模式对应的名单。
+    both_scheme = {
+        "name": "双名单",
+        "windows": ["00:00-06:00"],
+        "whitelist": ["123456"],
+        "exempt_sessions": ["999999"],
+    }
+    whitelist_plugin = make_plugin(
+        {"schemes": [both_scheme], "scope": "all", "session_filter_mode": "whitelist"}
+    )
+    whitelist_plugin._now = lambda: night
+    assert whitelist_plugin._quiet_now(target_event).active
+    assert not whitelist_plugin._quiet_now(other_group).active
+
+    exempt_plugin = make_plugin(
+        {"schemes": [both_scheme], "scope": "all", "session_filter_mode": "exempt"}
+    )
+    exempt_plugin._now = lambda: night
+    assert exempt_plugin._quiet_now(target_event).active
+    assert not exempt_plugin._quiet_now(other_group).active
+
+    # scope=groups + exempt：豁免名单只做减法，范围外私聊不会被拉进来。
+    groups_plugin = make_plugin(
+        {"schemes": [scheme], "scope": "groups", "session_filter_mode": "exempt"}
+    )
+    groups_plugin._now = lambda: night
+    assert groups_plugin._in_scope(other_group)
+    assert not groups_plugin._in_scope(private_event)
+    assert not groups_plugin._quiet_now(target_event).active
+    assert groups_plugin._quiet_now(other_group).active
+    assert not groups_plugin._quiet_now(private_event).active
+
+    print("✅ 方案豁免名单：空跟随全局 / 名单内豁免 / 两种模式互斥")
+
+
 def test_format_helpers() -> None:
     today = date(2026, 10, 20)
     assert qh.format_day_label(today, today) == "今天"
@@ -978,7 +1064,7 @@ def test_loader() -> None:
     assert metadata is not None
     assert metadata.name == "astrbot_plugin_quiet_hours", metadata.name
     assert metadata.display_name == "静默时段", metadata.display_name
-    assert metadata.version == "1.4.0", metadata.version
+    assert metadata.version == "1.5.0", metadata.version
 
     classes = PluginManager._get_classes(sys.modules[qh.__name__])
     assert classes == ["QuietHoursPlugin"], classes
@@ -990,17 +1076,23 @@ def test_loader() -> None:
         "holiday_enabled",
         "holiday_auto_update",
         "block_mode",
+        "session_filter_mode",
         "temp_silence_notice",
         "feedback_exempt_on",
         "feedback_silence_on",
     ):
         assert key in schema, key
     assert schema["block_mode"]["default"] == "full"
+    assert schema["session_filter_mode"]["default"] == "whitelist"
     assert schema["context_plugins"]["default"] == []
     assert schema["schemes"]["type"] == "template_list"
     assert schema["schemes"]["templates"]["scheme"]["display_item"] == "name"
     assert schema["schemes"]["templates"]["scheme"]["items"]["windows"]["type"] == "list"
     assert schema["schemes"]["templates"]["scheme"]["items"]["whitelist"]["type"] == "list"
+    assert (
+        schema["schemes"]["templates"]["scheme"]["items"]["exempt_sessions"]["type"]
+        == "list"
+    )
 
     runtime = PLUGIN_DIR / "_test_runtime"
     runtime.mkdir(exist_ok=True)
@@ -1043,6 +1135,7 @@ def main() -> int:
         test_module_root()
         test_scheme_state()
         test_scheme_whitelist_overlay()
+        test_scheme_exempt_overlay()
         test_format_helpers()
         test_wake_detection()
         test_block_modes()

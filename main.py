@@ -11,7 +11,7 @@
 3. 发送前：兜底清空其他插件生成的回复内容（针对不经过 LLM 的直接回复插件）。
 
 作者：AcceleratorYue
-版本：1.4.0
+版本：1.5.0
 """
 
 from __future__ import annotations
@@ -54,7 +54,7 @@ except Exception:  # pragma: no cover
         pass
 
 
-PLUGIN_VERSION = "1.4.0"
+PLUGIN_VERSION = "1.5.0"
 LOG_PREFIX = "[静默时段]"
 
 STATUS_COMMANDS = ("静默状态", "免打扰状态", "静默查询")
@@ -103,6 +103,9 @@ DEFAULT_OPTIONS: dict[str, Any] = {
     "holiday_update_url": "",
     "timezone": "",
     "scope": "all",
+    # 会话过滤模式：whitelist = 方案 whitelist 内生效；exempt = 方案 exempt_sessions 内豁免，
+    # 其余（仍在全局 scope 内）会话生效。两者互斥，只读取当前模式对应字段。
+    "session_filter_mode": "whitelist",
     # 拦截模式：
     #   full         = 完全关闭：静默期其他插件一律不执行（内置高优先级历史持久化除外）
     #   keep_context = 保留上下文/缓存：只允许 context_plugins 白名单里的插件处理消息，
@@ -472,7 +475,7 @@ def format_duration(seconds: float) -> str:
 
 @dataclass(frozen=True)
 class QuietScheme:
-    """一个静默方案：静默时间段 + 每周重复 + 法定节假日行为 + 会话白名单。"""
+    """一个静默方案：静默时间段 + 每周重复 + 法定节假日行为 + 会话过滤名单。"""
 
     name: str
     enabled: bool
@@ -480,6 +483,7 @@ class QuietScheme:
     windows: tuple[QuietWindow, ...]
     holidays: str  # skip = 法定节假日跳过；run = 法定节假日也启用
     whitelist: frozenset[str] = frozenset()
+    exempt_sessions: frozenset[str] = frozenset()
 
     def applies_on(
         self,
@@ -506,10 +510,23 @@ class QuietScheme:
     def holiday_text(self) -> str:
         return "法定节假日也启用" if self.holidays == "run" else "法定节假日跳过"
 
-    def whitelist_text(self, scope_text: str = "全局范围") -> str:
+    def filter_text(
+        self, filter_mode: str = "whitelist", scope_text: str = "全局范围"
+    ) -> str:
+        """当前过滤模式下的名单描述；空名单表示跟随全局范围。"""
+
+        if str(filter_mode).strip().lower() == "exempt":
+            if not self.exempt_sessions:
+                return f"跟随全局范围（{scope_text}）"
+            return "豁免名单：" + "、".join(sorted(self.exempt_sessions))
         if not self.whitelist:
             return f"跟随全局范围（{scope_text}）"
         return "白名单：" + "、".join(sorted(self.whitelist))
+
+    def whitelist_text(self, scope_text: str = "全局范围") -> str:
+        """兼容旧调用：白名单描述。"""
+
+        return self.filter_text("whitelist", scope_text)
 
 
 def _as_bool(value: Any, default: bool = True) -> bool:
@@ -561,13 +578,23 @@ def _parse_scheme_item(item: Any, index: int) -> QuietScheme | None:
             f"{LOG_PREFIX} 忽略静默方案「{name}」：windows 为空或格式不正确（应形如 09:00-12:00）"
         )
         return None
+    whitelist = parse_whitelist(item.get("whitelist"))
+    exempt_sessions = parse_whitelist(
+        item.get("exempt_sessions") or item.get("exempt")
+    )
+    if whitelist and exempt_sessions:
+        logger.warning(
+            f"{LOG_PREFIX} 方案「{name}」同时填写了白名单和豁免名单；"
+            "当前会话过滤模式只会读取其中一个，另一份名单不参与判断"
+        )
     return QuietScheme(
         name=name,
         enabled=_as_bool(item.get("enabled", True)),
         weekdays=frozenset(weekdays),
         windows=tuple(windows),
         holidays=holiday_mode,
-        whitelist=parse_whitelist(item.get("whitelist")),
+        whitelist=whitelist,
+        exempt_sessions=exempt_sessions,
     )
 
 
@@ -654,11 +681,26 @@ def scheme_matches_event(
     scheme: QuietScheme,
     event: AstrMessageEvent | None,
     scope: str,
+    filter_mode: str = "whitelist",
 ) -> bool:
-    """方案对该事件是否适用：有白名单时只按白名单，否则跟随全局范围。"""
+    """方案对该事件是否适用。
+
+    whitelist：有白名单时只按白名单，否则跟随全局范围。
+    exempt：先跟随全局范围，命中豁免名单的会话不适用，其余照常适用；
+    豁免名单为空时等同跟随全局范围。
+    """
 
     if not scheme.enabled:
         return False
+    mode = str(filter_mode or "whitelist").strip().lower()
+    if mode == "exempt":
+        if not scope_matches_event(event, scope):
+            return False
+        if scheme.exempt_sessions and (
+            event_session_targets(event) & set(scheme.exempt_sessions)
+        ):
+            return False
+        return True
     if scheme.whitelist:
         return bool(event_session_targets(event) & set(scheme.whitelist))
     return scope_matches_event(event, scope)
@@ -668,8 +710,15 @@ def schemes_for_event(
     schemes: list[QuietScheme],
     event: AstrMessageEvent | None,
     scope: str,
+    filter_mode: str = "whitelist",
 ) -> list[QuietScheme]:
-    return [scheme for scheme in schemes if scheme_matches_event(scheme, event, scope)]
+    return [
+        scheme
+        for scheme in schemes
+        if scheme_matches_event(scheme, event, scope, filter_mode)
+    ]
+
+
 def _holiday_entries(payload: Any) -> list[tuple[date, str, bool]]:
     """解析节假日数据，兼容 holiday-cn、timor.tech 与精简数组格式。"""
 
@@ -1055,6 +1104,14 @@ class QuietHoursPlugin(Star):
             return [str(item) for item in value if str(item).strip()]
         return []
 
+    def _session_filter_mode(self) -> str:
+        """会话过滤模式：whitelist=白名单；exempt=豁免名单。"""
+
+        raw = str(self._opt("session_filter_mode") or "whitelist").strip().lower()
+        if raw in {"exempt", "exemption", "blacklist", "exclude", "豁免", "豁免名单"}:
+            return "exempt"
+        return "whitelist"
+
     def _migrate_schemes_config(self) -> None:
         """把旧版 schemes JSON 字符串迁移为 WebUI template_list 的列表。"""
 
@@ -1122,6 +1179,9 @@ class QuietHoursPlugin(Star):
 
             data["whitelist"] = sorted(
                 parse_whitelist(data.get("whitelist", []))
+            )
+            data["exempt_sessions"] = sorted(
+                parse_whitelist(data.get("exempt_sessions", []))
             )
 
             holiday_mode = str(data.get("holidays", "skip")).strip().lower()
@@ -1202,7 +1262,9 @@ class QuietHoursPlugin(Star):
         holidays_enabled = self._bool_opt("holiday_enabled")
         if not enabled or not any(scheme.enabled for scheme in schemes):
             return QuietState()
-        applicable = schemes_for_event(schemes, event, scope)
+        applicable = schemes_for_event(
+            schemes, event, scope, self._session_filter_mode()
+        )
         if not applicable:
             return QuietState()
         return query_scheme_state(
@@ -1262,11 +1324,18 @@ class QuietHoursPlugin(Star):
         return self._quiet_now(event), None
 
     def _in_scope(self, event: AstrMessageEvent) -> bool:
-        """全局范围之外，允许方案白名单把特定会话单独纳入。"""
+        """事件是否进入插件处理范围。
+
+        whitelist：全局范围之外，允许方案白名单把特定会话单独纳入。
+        exempt：豁免名单只做减法，不把全局范围外的会话拉进来。
+        """
 
         enabled, _mode, schemes, scope, _context = self._config_snapshot()
         if not enabled:
             return False
+        mode = self._session_filter_mode()
+        if mode == "exempt":
+            return scope_matches_event(event, scope)
         if scope_matches_event(event, scope):
             return True
         return any(
@@ -1711,7 +1780,9 @@ class QuietHoursPlugin(Star):
         scope_text = {"all": "所有会话", "groups": "仅群聊", "private": "仅私聊"}.get(
             scope, scope
         )
-        applicable_schemes = schemes_for_event(schemes, event, scope)
+        filter_mode = self._session_filter_mode()
+        filter_mode_text = "豁免名单" if filter_mode == "exempt" else "白名单"
+        applicable_schemes = schemes_for_event(schemes, event, scope, filter_mode)
         state = query_scheme_state(
             now, applicable_schemes, self._holidays, holidays_enabled
         )
@@ -1752,9 +1823,12 @@ class QuietHoursPlugin(Star):
             lines.append(
                 f"· 方案「{scheme.name}」：{scheme.weekday_text()}；"
                 f"{scheme.window_text()}；{scheme.holiday_text()}；"
-                f"{scheme.whitelist_text(scope_text)}"
+                f"{scheme.filter_text(filter_mode, scope_text)}"
             )
-        lines.append(f"· 范围：{scope_text}；静默强度：{mode_text}；时区：{tz_name}")
+        lines.append(
+            f"· 范围：{scope_text}；会话过滤：{filter_mode_text}；"
+            f"静默强度：{mode_text}；时区：{tz_name}"
+        )
         lines.append(f"· 管理员豁免：{'开' if self._bool_opt('bypass_admins') else '关'}")
         group_id = self._group_id(event)
         temp_until = self._temp_silence_until(event) if group_id else None
@@ -1822,7 +1896,9 @@ class QuietHoursPlugin(Star):
             )
         else:
             _enabled, _mode, schemes, scope, _context = self._config_snapshot()
-            applicable = schemes_for_event(schemes, event, scope)
+            applicable = schemes_for_event(
+                schemes, event, scope, self._session_filter_mode()
+            )
             state = query_scheme_state(
                 now, applicable, self._holidays, self._bool_opt("holiday_enabled")
             )
