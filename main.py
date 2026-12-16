@@ -11,7 +11,7 @@
 3. 发送前：兜底清空其他插件生成的回复内容（针对不经过 LLM 的直接回复插件）。
 
 作者：AcceleratorYue
-版本：1.5.1
+版本：1.5.2
 """
 
 from __future__ import annotations
@@ -25,12 +25,20 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, tzinfo
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import At, Plain
 from astrbot.api.star import Context, Star
+
+try:
+    from .service_compat import provide_services
+    from .service_protocol import QuietStatusService
+except ImportError:  # pragma: no cover
+    from service_compat import provide_services  # type: ignore[no-redef]
+    from service_protocol import QuietStatusService  # type: ignore[no-redef]
 from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.star.filter.command import CommandFilter
 from astrbot.core.star.filter.command_group import CommandGroupFilter
@@ -54,7 +62,7 @@ except Exception:  # pragma: no cover
         pass
 
 
-PLUGIN_VERSION = "1.5.1"
+PLUGIN_VERSION = "1.5.2"
 LOG_PREFIX = "[静默时段]"
 
 STATUS_COMMANDS = ("静默状态", "免打扰状态", "静默查询")
@@ -930,7 +938,8 @@ class QuietHoursPlugin(Star):
         logger.info(f"{LOG_PREFIX} 插件 v{PLUGIN_VERSION} 已加载")
 
     async def initialize(self) -> None:
-        """插件启用后自动更新当年/次年法定节假日数据（后台，失败不影响使用）。"""
+        """插件启用后发布官方 quiet-status 服务并后台更新法定节假日数据。"""
+        provide_services(self.context, (QuietStatusService, _QuietStatusServiceImpl(self)))
 
         if not self._bool_opt("holiday_enabled"):
             return
@@ -1328,6 +1337,147 @@ class QuietHoursPlugin(Star):
         if self._is_group_exempt(event):
             return QuietState(), None
         return self._quiet_now(event), None
+
+    def query_target_status(
+        self, target_umo: str, caller_actor_id: str = ""
+    ) -> dict[str, Any]:
+        """纯只读查询指定 UMO 与触发者的真实静默状态，供插件间服务调用。"""
+        umo = str(target_umo or "").strip()
+        actor = str(caller_actor_id or "").strip()
+        parts = umo.split(":", 2)
+        platform_name = parts[0] if len(parts) >= 1 else ""
+        msg_type = parts[1] if len(parts) >= 2 else ""
+        session_id = parts[2].strip() if len(parts) >= 3 else umo
+        is_group = any(
+            k in msg_type.lower() for k in ("group", "channel", "guild", "supergroup")
+        )
+
+        class _ProbeEvent:
+            def __init__(self) -> None:
+                self.unified_msg_origin = umo
+                self.message_obj = SimpleNamespace(
+                    session_id=session_id,
+                    group_id=session_id if is_group else "",
+                )
+
+            def get_platform_name(self) -> str:
+                return platform_name
+
+            def get_group_id(self) -> str:
+                return session_id if is_group else ""
+
+            def get_sender_id(self) -> str:
+                return actor
+
+            def is_private_chat(self) -> bool:
+                return not is_group
+
+            def is_admin(self) -> bool:
+                return False
+
+        probe_ev: Any = _ProbeEvent()
+        enabled, _mode, schemes, scope, _ctx = self._config_snapshot()
+        now = self._now()
+        holidays_enabled = self._bool_opt("holiday_enabled")
+
+        curfew_active = False
+        if enabled:
+            for sc in schemes:
+                if not sc.enabled:
+                    continue
+                nm = sc.name.lower()
+                has_night = any(
+                    w.start > w.end or w.start.hour >= 22 or w.end.hour <= 9
+                    for w in sc.windows
+                )
+                if has_night or any(k in nm for k in ("宵禁", "夜间", "sleep", "curfew")):
+                    st_c = query_scheme_state(now, [sc], self._holidays, holidays_enabled)
+                    if st_c.active:
+                        curfew_active = True
+                        break
+
+        admin_exempt = False
+        if enabled and self._bool_opt("bypass_admins") and actor:
+            if actor in set(self._list_opt("extra_admin_ids")):
+                admin_exempt = True
+            else:
+                try:
+                    cfg = self.context.get_config() if self.context else None
+                    if isinstance(cfg, dict):
+                        admins = {str(x).strip() for x in (cfg.get("admins_id") or []) if str(x).strip()}
+                        admin_exempt = actor in admins
+                except Exception:
+                    pass
+
+        if not enabled:
+            return {
+                "target_umo": umo,
+                "target_id": session_id,
+                "is_group": is_group,
+                "active_for_target": False,
+                "admin_exempt": admin_exempt,
+                "is_group_exempt": False,
+                "is_temp_silence": False,
+                "is_nocturnal_curfew": False,
+                "matched_schemes": [],
+                "next_open_str": "",
+                "reason": "quiet_hours 未启用",
+            }
+        if admin_exempt:
+            return {
+                "target_umo": umo,
+                "target_id": session_id,
+                "is_group": is_group,
+                "active_for_target": False,
+                "admin_exempt": True,
+                "is_group_exempt": False,
+                "is_temp_silence": False,
+                "is_nocturnal_curfew": curfew_active,
+                "matched_schemes": [],
+                "next_open_str": "",
+                "reason": "管理员不受静默时段限制",
+            }
+        if not self._in_scope(probe_ev):
+            return {
+                "target_umo": umo,
+                "target_id": session_id,
+                "is_group": is_group,
+                "active_for_target": False,
+                "admin_exempt": False,
+                "is_group_exempt": False,
+                "is_temp_silence": False,
+                "is_nocturnal_curfew": curfew_active,
+                "matched_schemes": [],
+                "next_open_str": "",
+                "reason": "不在静默时段作用域内",
+            }
+
+        state, temp_until = self._effective_quiet(probe_ev)
+        is_exempt = is_group and self._is_group_exempt(probe_ev) and temp_until is None
+        open_str = state.next_open.strftime("%H:%M") if state.next_open else ""
+        matched = (active_scheme_names(now, schemes_for_event(schemes, probe_ev, scope), self._holidays, holidays_enabled) if (state.active and temp_until is None) else [])
+        if temp_until is not None:
+            reason = f"群 {session_id} 处于临时单独静默（至 {open_str}）"
+        elif is_exempt:
+            reason = f"群 {session_id} 已临时豁免定时静默"
+        elif state.active:
+            reason = f"命中静默方案：{', '.join(matched)}（{open_str} 结束）"
+        else:
+            reason = "当前可正常对话"
+        return {
+            "target_umo": umo,
+            "target_id": session_id,
+            "is_group": is_group,
+            "active_for_target": bool(state.active),
+            "admin_exempt": False,
+            "is_group_exempt": is_exempt,
+            "is_temp_silence": temp_until is not None,
+            "is_nocturnal_curfew": curfew_active,
+            "matched_schemes": matched,
+            "next_open_str": open_str,
+            "reason": reason,
+        }
+
 
     def _in_scope(self, event: AstrMessageEvent) -> bool:
         """事件是否进入插件处理范围。
@@ -2056,3 +2206,27 @@ class QuietHoursPlugin(Star):
         if task is not None and not task.done():
             task.cancel()
         logger.info(f"{LOG_PREFIX} 插件已卸载")
+
+
+class _QuietStatusServiceImpl:
+    def __init__(self, plugin: "QuietHoursPlugin") -> None:
+        self._plugin = plugin
+
+    async def is_quiet_for_target(
+        self, target_umo: str, caller_actor_id: str = ""
+    ) -> dict[str, Any]:
+        return self._plugin.query_target_status(target_umo, caller_actor_id)
+
+    async def summary(self) -> dict[str, Any]:
+        enabled, mode, schemes, scope, _ctx = self._plugin._config_snapshot()
+        probe = self._plugin.query_target_status("napcat:FriendMessage:__summary_probe__", "")
+        return {
+            "enabled": enabled,
+            "block_mode": mode,
+            "scope": scope,
+            "schemes": len([s for s in schemes if s.enabled]),
+            "exempt_groups": sorted(self._plugin._exempt_groups),
+            "temp_silences": len(self._plugin._temp_silences),
+            "holidays_loaded": len(self._plugin._holidays),
+            "nocturnal_curfew_active": bool(probe.get("is_nocturnal_curfew", False)),
+        }

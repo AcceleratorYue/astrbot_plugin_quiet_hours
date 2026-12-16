@@ -978,7 +978,7 @@ def test_loader() -> None:
     assert metadata is not None
     assert metadata.name == "astrbot_plugin_quiet_hours", metadata.name
     assert metadata.display_name == "静默时段", metadata.display_name
-    assert metadata.version == "1.4.0", metadata.version
+    assert metadata.version == qh.PLUGIN_VERSION, metadata.version
 
     classes = PluginManager._get_classes(sys.modules[qh.__name__])
     assert classes == ["QuietHoursPlugin"], classes
@@ -1033,6 +1033,52 @@ def test_loader() -> None:
     print("✅ 加载器校验：metadata / 插件类 / 配置 schema / 默认值 / 旧 schemes 迁移")
 
 
+def test_quiet_status_service() -> None:
+    from astrbot.core.star.plugin_service import PluginServiceRegistry
+    from astrbot.core.star.star import StarMetadata
+    from astrbot.core.utils.plugin_scope import plugin_scope
+
+    reg = PluginServiceRegistry()
+    meta = StarMetadata(author="AcceleratorYue", name="astrbot_plugin_quiet_hours", version=qh.PLUGIN_VERSION)
+
+    class FakeCtx:
+        service = reg
+        def get_config(self): return {"admins_id": ["999"]}
+
+    async def run() -> None:
+        plugin = qh.QuietHoursPlugin(
+            FakeCtx(),
+            {
+                "enabled": True,
+                "holiday_auto_update": False,
+                "bypass_admins": True,
+                "schemes": [
+                    {
+                        "name": "夜间宵禁",
+                        "enabled": True,
+                        "windows": "00:00-23:59",
+                        "weekdays": "1-7",
+                        "holiday_mode": "all",
+                    }
+                ],
+            },
+        )
+        with plugin_scope(meta.plugin_id), reg._lifecycle(meta):
+            await plugin.initialize()
+        h = await reg.require("acceleratoryue/astrbot_plugin_quiet_hours", "quiet-status", timeout=0)
+        st = await h.is_quiet_for_target("napcat:GroupMessage:123456", "1001")
+        assert st["active_for_target"] is True, st
+        assert st["is_nocturnal_curfew"] is True, st
+        st_adm = await h.is_quiet_for_target("napcat:GroupMessage:123456", "999")
+        assert st_adm["active_for_target"] is False and st_adm["admin_exempt"] is True, st_adm
+        sm = await h.summary()
+        assert sm["enabled"] is True and sm["schemes"] == 1, sm
+        await plugin.terminate()
+
+    asyncio.run(run())
+    print("✅ 官方服务：quiet-status (is_quiet_for_target / summary)")
+
+
 def main() -> int:
     try:
         test_parse_windows()
@@ -1057,6 +1103,7 @@ def main() -> int:
         test_natural_silence_trigger()
         test_state_persistence()
         test_loader()
+        test_quiet_status_service()
     except AssertionError:
         traceback.print_exc()
         return 1

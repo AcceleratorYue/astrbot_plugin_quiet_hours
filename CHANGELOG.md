@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.2 (2026-12-17)
+
+- 适配 AstrBot 4.30.5 官方插件间服务（`context.service`）：发布 `quiet-status` 服务（`is_quiet_for_target` / `summary`）与 `contract/quiet-status/__init__.pyi` 类型存根，供 `inner_habitat` 等插件免侵入私有属性直查静默/豁免/宵禁状态。
+
 ## 1.5.1 (2026-12-01)
 
 为每个静默方案增加会话豁免名单；会话过滤模式改为每个方案独立设置。
